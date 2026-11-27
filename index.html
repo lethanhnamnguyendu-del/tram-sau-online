@@ -12,13 +12,15 @@ canvas{width:100%;display:block;background:#000;touch-action:none}
 .pn{pointer-events:auto;background:#000c;border:1px solid #6a1b1b;border-radius:8px;padding:14px;margin:10px;max-width:340px;max-height:90%;overflow:auto}
 .pn h2{margin:0 0 6px;color:#e04040}.pn small{color:#999}.pn ul{padding-left:18px;margin:8px 0}
 button,input{font:inherit;color:#eee;background:#2a1212;border:1px solid #7a2222;border-radius:6px;padding:6px 12px;margin:3px 0}
-button{cursor:pointer}button:hover{background:#4a1818}
+button{cursor:pointer}button:hover{background:#4a1818}button:disabled{opacity:.5;cursor:default}
 #bn{position:absolute;top:34px;left:0;right:0;text-align:center;font-weight:700;font-size:20px;color:#ff5555;text-shadow:0 0 8px #000,0 0 14px #900;pointer-events:none}
 #bt{position:absolute;right:10px;bottom:10px;display:flex;gap:8px}
 #bt button{font-weight:700;padding:14px 16px;background:#400;display:none}
+#roomCode{user-select:text;word-break:break-all;color:#ffd34d}
 </style></head><body>
 <div id="app"><canvas id="cv" width="900" height="540"></canvas><div id="bn"></div><div id="ov" class="top"></div>
 <div id="bt"><button id="bK">CẮN</button><button id="bE">DÙNG / BÁO</button></div></div>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 const T=40,MW=40,MH=24,$=id=>document.getElementById(id),cv=$('cv'),ov=$('ov');
 const esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
@@ -28,146 +30,92 @@ const AN=[["Sói","#7d8799",1,2],["Cáo","#d9731f",1,1],["Mèo đen","#33333d",1
 const SH=["#b33","#37c","#3a5","#c8a020","#a4c","#2ab","#e70","#889"];
 const TN=["Sửa máy phát điện","Nối lại dây điện","Khởi động lò sưởi","Nạp pin radio","Dọn mẫu vật","Đóng van hơi","Tải dữ liệu","Thắp đèn khẩn cấp"];
 let G,rnd,tasks=[],R=null,phase='lobby',roles={},dead=new Set(),done=new Set(),bodies=[],M=null,winner=null,killCD=0,hold=0,LR=185,js=null,bannerT;
+let peerClient=null,roomOwner=null,hostConn=null,netRoster={},netHandlers={},isRoomHost=false,netConns={};
 const keys={},P={x:800,y:500,f:1,m:0,n:'Thú'+(Math.random()*90+10|0)};
 function rng(s){return()=>{s|=0;s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
-function genMap(seed){rnd=rng(seed);G=[];
- for(let y=0;y<MH;y++){G[y]=[];for(let x=0;x<MW;x++){let w=x==0||y==0||x==MW-1||y==MH-1;
-  if(!w&&x%10==0&&![3,4,5].includes(y%8))w=1;if(!w&&y%8==0&&![4,5,6].includes(x%10))w=1;G[y][x]=w?1:0}}
- for(let ry=0;ry<3;ry++)for(let rx=0;rx<4;rx++){const bx=rx*10+(rnd()<.5?1:7)+(rnd()*2|0),by=ry*8+(rnd()<.5?1:6);G[by][bx]=G[by][bx+1]=1}}
+function genMap(seed){rnd=rng(seed);G=[];for(let y=0;y<MH;y++){G[y]=[];for(let x=0;x<MW;x++){let w=x==0||y==0||x==MW-1||y==MH-1;if(!w&&x%10==0&&![3,4,5].includes(y%8))w=1;if(!w&&y%8==0&&![4,5,6].includes(x%10))w=1;G[y][x]=w?1:0}}for(let ry=0;ry<3;ry++)for(let rx=0;rx<4;rx++){const bx=rx*10+(rnd()<.5?1:7)+(rnd()*2|0),by=ry*8+(rnd()<.5?1:6);G[by][bx]=G[by][bx+1]=1}}
 const solid=(px,py)=>{const x=px/T|0,y=py/T|0;return px<0||py<0||x>=MW||y>=MH||G[y][x]};
 const canGo=(x,y,r=11)=>!(solid(x-r,y-r)||solid(x+r,y-r)||solid(x-r,y+r)||solid(x+r,y+r));
-const peers=()=>R?R.peers().filter(p=>p.kind=='viewer'):[];
-const myId=()=>{const p=peers().find(p=>p.isMe&&p.sameTab);return p&&p.peer};
-const host=()=>peers().map(p=>p.peer).sort()[0];
-const isHost=()=>myId()&&myId()==host();
-const alive=id=>roles[id]&&!dead.has(id)&&peers().some(p=>p.peer==id);
+const peers=()=>R?Object.keys(netRoster).map(id=>({peer:id,isMe:id===R.id,sameTab:id===R.id,kind:'viewer',presence:netRoster[id]||{n:'Thú',x:800,y:500}})):[];
+const myId=()=>R&&R.id;
+const host=()=>roomOwner;
+const isHost=()=>!!myId()&&myId()===host();
+const alive=id=>!!roles[id]&&!dead.has(id)&&peers().some(p=>p.peer===id);
 const myRole=()=>roles[myId()]&&roles[myId()].r;
-const pr=id=>{const p=peers().find(p=>p.peer==id);return p?p.presence:{x:P.x,y:P.y}};
+const pr=id=>netRoster[id]||{x:P.x,y:P.y};
 function msg(t,ms=3500){const b=$('bn');b.textContent=t;clearTimeout(bannerT);bannerT=setTimeout(()=>b.textContent='',ms)}
 function spawn(){const ids=Object.keys(roles).sort(),i=Math.max(0,ids.indexOf(myId())),a=i*1.9;P.x=800+Math.cos(a)*28;P.y=500+Math.sin(a)*28}
 
-// ---------- mạng ----------
-async function init(){
- genMap(1);ovLobby();
- try{R=window.claude?await claude.use('room'):null}catch(e){R=null}
- if(!R){$('hint').textContent='Chưa kết nối phòng. Hãy mở link này trong claude.ai (đã đăng nhập) và mời bạn bè vào xem.';return}
- R.on('start',m=>{if(m.peer!=host())return;startGame(m.data)});
- R.on('kill',m=>{const v=m.data&&m.data.v;if(phase!='play'||!roles[m.peer]||roles[m.peer].r!='i'||!alive(v)||roles[v].r!='c')return;
-  const q=pr(v);bodies.push({x:q.x,y:q.y,a:roles[v].a});dead.add(v);
-  if(v==myId())msg('Bạn đã bị hạ gục… giờ bạn là hồn ma. Vẫn có thể làm nhiệm vụ!',5000);checkWin()});
- R.on('report',m=>{if(phase=='play'&&alive(m.peer)){phase='meet';M={end:Date.now()+30000,votes:{},res:null,back:0};bodies=[];ovMeet()}});
- R.on('vote',m=>{if(phase=='meet'&&M&&!M.res&&alive(m.peer)){M.votes[m.peer]=String(m.data&&m.data.to);ovMeet()}});
- R.on('task',m=>{const i=m.data&&m.data.i;if(roles[m.peer]&&roles[m.peer].r=='c'&&tasks[i]){done.add(i);checkWin()}});
- R.on('reset',m=>{if(m.peer!=host())return;phase='lobby';roles={};dead.clear();done.clear();bodies=[];M=null;winner=null;tasks=[];genMap(1);P.x=800;P.y=500;ovLobby()});
- setInterval(()=>R.presence({x:P.x|0,y:P.y|0,f:P.f,m:P.m,n:P.n}),60);
- setInterval(()=>{if(phase=='lobby'&&$('pl')){$('pl').innerHTML=peers().map(p=>'<li>'+esc(p.presence.n||'?')+(p.peer==host()?' ⭐':'')+(p.isMe?' (bạn)':'')+'</li>').join('');
-  $('go').style.display=isHost()?'':'none';$('hint').textContent=isHost()?'Bạn là chủ phòng. Cần ≥2 người (vui nhất 4–8).':'Chờ chủ phòng ⭐ bắt đầu…'}},500);
+// PeerJS: phòng dùng chủ phòng làm máy chủ chuyển tiếp các sự kiện cho mọi người.
+function dispatch(type,m){(netHandlers[type]||[]).forEach(fn=>{try{fn(m)}catch(e){console.error(e)}})}
+function sendConn(conn,packet){if(conn&&conn.open)try{conn.send(packet)}catch(e){}}
+function broadcast(packet,except){if(!isRoomHost)return;Object.values(netConns).forEach(c=>{if(c&&c.peer!==except)sendConn(c,packet)})}
+function setRoster(next){netRoster={...next};if(R&&R.id&&!netRoster[R.id])netRoster[R.id]={n:P.n,x:P.x,y:P.y,f:P.f,m:P.m}}
+function acceptConnection(conn){
+ conn.on('open',()=>{
+  if(isRoomHost){netConns[conn.peer]=conn;netRoster[conn.peer]=netRoster[conn.peer]||{n:'Thú',x:800,y:500,f:1,m:0};sendConn(conn,{_p:'roster',roster:netRoster});broadcast({_p:'roster',roster:netRoster},conn.peer)}
+  else if(conn.peer===roomOwner){hostConn=conn;sendConn(conn,{_p:'join',presence:netRoster[R.id]})}
+ });
+ conn.on('data',packet=>{
+  if(!packet||typeof packet!=='object')return;
+  if(packet._p==='join'&&isRoomHost){netRoster[conn.peer]=packet.presence||{n:'Thú',x:800,y:500,f:1,m:0};sendConn(conn,{_p:'roster',roster:netRoster});broadcast({_p:'roster',roster:netRoster},conn.peer);return}
+  if(packet._p==='roster'&&!isRoomHost&&conn.peer===roomOwner){setRoster(packet.roster||{});return}
+  if(packet._p==='presence'){
+   if(isRoomHost){netRoster[conn.peer]=packet.presence||netRoster[conn.peer];broadcast({_p:'presence',peer:conn.peer,presence:netRoster[conn.peer]},conn.peer)}
+   else if(conn.peer===roomOwner){netRoster[packet.peer]=packet.presence||{}}
+   return;
+  }
+  if(packet._p==='roster_update'&&isRoomHost){broadcast(packet,conn.peer);return}
+  if(packet._p==='evt'){
+   if(isRoomHost){dispatch(packet.type,{peer:conn.peer,data:packet.data});broadcast({...packet,from:conn.peer},conn.peer)}
+   else if(conn.peer===roomOwner)dispatch(packet.type,{peer:packet.from,data:packet.data});
+  }
+ });
+ conn.on('close',()=>{
+  if(isRoomHost){delete netConns[conn.peer];delete netRoster[conn.peer];broadcast({_p:'roster',roster:netRoster})}
+  else if(conn.peer===roomOwner){hostConn=null;msg('Mất kết nối với chủ phòng.',5000)}
+ });
+ conn.on('error',e=>msg('Lỗi kết nối: '+(e.type||'hãy thử lại'),5000));
 }
-function startHost(){const ps=peers().slice(0,8);if(ps.length<2){msg('Cần ít nhất 2 người!');return}
- const ids=ps.map(p=>p.peer).sort(()=>Math.random()-.5),sl=[0,1,2,3,4,5,6,7].sort(()=>Math.random()-.5),ni=ids.length>=6?2:1,ro={};
- ids.forEach((id,i)=>ro[id]={r:i<ni?'i':'c',a:sl[i],n:String(ps.find(p=>p.peer==id).presence.n||'Thú').slice(0,12)});
- R.emit('start',{seed:Math.random()*1e9|0,roles:ro})}
-function startGame(d){genMap(d.seed);roles=d.roles;dead.clear();done.clear();bodies=[];M=null;winner=null;phase='play';hold=0;
- const rs=[0,1,2,3,4,5,6,7,8,9,10,11].sort(()=>rnd()-.5).slice(0,8);
- tasks=rs.map((r,i)=>({x:((r%4)*10+5)*T+20,y:((r/4|0)*8+2)*T+20,n:TN[i]}));
- spawn();killCD=Date.now()+12000;ov.className='';ov.innerHTML='';
- msg(myRole()=='i'?'Bạn là KẺ SĂN MỒI. Âm thầm hạ gục từng người (Space). Đừng để bị phát hiện.':myRole()=='c'?'Bạn là THÚ SỐNG SÓT. Hoàn thành nhiệm vụ ❗ và tìm ra kẻ săn mồi.':'Bạn đang xem trận đấu.',6000)}
-function checkWin(){if(phase!='play')return;const ids=Object.keys(roles).filter(alive);
- const ni=ids.filter(i=>roles[i].r=='i').length,nc=ids.length-ni;
- if(!ni)winner='c';else if(ni>=nc)winner='i';else if(tasks.length&&done.size>=tasks.length)winner='c';
- if(winner){phase='over';ovOver()}}
-
-// ---------- hành động ----------
-function tryKill(){if(!R||phase!='play'||myRole()!='i'||!alive(myId())||Date.now()<killCD)return;
- let best=null,bd=75;peers().forEach(p=>{if(p.isMe||!alive(p.peer)||roles[p.peer].r!='c')return;const d=Math.hypot(p.presence.x-P.x,p.presence.y-P.y);if(d<bd){bd=d;best=p.peer}});
- if(best){R.emit('kill',{v:best});killCD=Date.now()+20000}}
-function tryReport(){if(R&&phase=='play'&&alive(myId())&&bodies.some(b=>Math.hypot(b.x-P.x,b.y-P.y)<85))R.emit('report',{})}
-function vote(to){if(phase=='meet'&&M&&!M.res&&alive(myId())&&!M.votes[myId()])R.emit('vote',{to})}
-function resolve(){const tl={};Object.values(M.votes).forEach(v=>tl[v]=(tl[v]||0)+1);let top=null,mx=0,tie=0;
- for(const k in tl){if(tl[k]>mx){mx=tl[k];top=k;tie=0}else if(tl[k]==mx)tie=1}
- const ej=top&&top!='skip'&&!tie&&roles[top]?top:null;if(ej)dead.add(ej);M.res={id:ej};M.back=Date.now()+5000;ovMeet()}
+function setupNetwork(p,id,owner,ownerMode){
+ peerClient=p;roomOwner=owner;isRoomHost=ownerMode;hostConn=null;netConns={};netHandlers={};
+ netRoster={[id]:{n:P.n,x:P.x,y:P.y,f:P.f,m:P.m}};
+ R={id,peers,on(type,fn){(netHandlers[type]||(netHandlers[type]=[])).push(fn)},
+  emit(type,data){const packet={_p:'evt',type,data,from:id};dispatch(type,{peer:id,data});if(isRoomHost)broadcast(packet);else sendConn(hostConn,packet)},
+  presence(data){netRoster[id]=data;if(isRoomHost)broadcast({_p:'presence',peer:id,presence:data});else sendConn(hostConn,{_p:'presence',presence:data})}
+ };
+ if(ownerMode)p.on('connection',acceptConnection);
+ else acceptConnection(p.connect(owner,{reliable:true}));
+ R.on('start',m=>{if(m.peer===host())startGame(m.data)});
+ R.on('kill',m=>{const v=m.data&&m.data.v;if(phase!=='play'||!roles[m.peer]||roles[m.peer].r!=='i'||!alive(v)||roles[v].r!=='c')return;const q=pr(v);bodies.push({x:q.x,y:q.y,a:roles[v].a});dead.add(v);if(v===myId())msg('Bạn đã bị hạ gục… giờ bạn là hồn ma. Vẫn có thể làm nhiệm vụ!',5000);checkWin()});
+ R.on('report',m=>{if(phase==='play'&&alive(m.peer)){phase='meet';M={end:Date.now()+30000,votes:{},res:null,back:0};bodies=[];ovMeet()}});
+ R.on('vote',m=>{if(phase==='meet'&&M&&!M.res&&alive(m.peer)){M.votes[m.peer]=String(m.data&&m.data.to);ovMeet()}});
+ R.on('task',m=>{const i=m.data&&m.data.i;if(roles[m.peer]&&roles[m.peer].r==='c'&&tasks[i]&&!done.has(i)){done.add(i);checkWin()}});
+ R.on('reset',m=>{if(m.peer!==host())return;phase='lobby';roles={};dead.clear();done.clear();bodies=[];M=null;winner=null;tasks=[];genMap(1);P.x=800;P.y=500;ovLobby()});
+}
+function createRoom(){if(peerClient){msg('Bạn đã kết nối phòng rồi.');return}if(!window.Peer){msg('Không tải được PeerJS. Kiểm tra mạng rồi tải lại trang.');return}
+ $('hint').textContent='Đang tạo phòng…';const p=new Peer();p.on('open',id=>{setupNetwork(p,id,id,true);$('roomCode').textContent=id;msg('Đã tạo phòng! Gửi mã cho bạn bè.',5000)});p.on('error',e=>{$('hint').textContent='Không tạo được phòng: '+(e.type||e.message||'lỗi');peerClient=null});p.on('disconnected',()=>msg('Mất kết nối tới máy chủ PeerJS.',5000))}
+function joinRoom(){if(peerClient){msg('Bạn đã kết nối phòng rồi.');return}if(!window.Peer){msg('Không tải được PeerJS. Kiểm tra mạng rồi tải lại trang.');return}
+ const owner=$('roomId').value.trim();if(!owner){$('hint').textContent='Nhập mã ID phòng trước.';return}$('hint').textContent='Đang kết nối phòng…';const p=new Peer();p.on('open',id=>{setupNetwork(p,id,owner,false);$('hint').textContent='Đang kết nối tới chủ phòng…'});p.on('error',e=>{$('hint').textContent='Không kết nối được: '+(e.type||e.message||'kiểm tra mã phòng');peerClient=null});p.on('disconnected',()=>msg('Mất kết nối tới máy chủ PeerJS.',5000))}
+function init(){genMap(1);ovLobby();setInterval(()=>{if(R)R.presence({x:P.x|0,y:P.y|0,f:P.f,m:P.m,n:P.n})},100);setInterval(()=>{if(phase==='lobby'&&$('pl')){$('pl').innerHTML=peers().map(p=>'<li>'+esc(p.presence.n||'?')+(p.peer===host()?' ⭐':'')+(p.isMe?' (bạn)':'')+'</li>').join('');$('go').style.display=isHost()?'':'none';$('hint').textContent=!R?'Tạo phòng mới hoặc nhập mã ID để tham gia.':isHost()?'Bạn là chủ phòng. Cần ít nhất 2 người để bắt đầu.':'Đã kết nối. Chờ chủ phòng bắt đầu…'}},500)}
+function startHost(){if(!isHost())return;const ps=peers().slice(0,8);if(ps.length<2){msg('Cần ít nhất 2 người đã kết nối!');return}const ids=ps.map(p=>p.peer).sort(()=>Math.random()-.5),sl=[0,1,2,3,4,5,6,7].sort(()=>Math.random()-.5),ni=ids.length>=6?2:1,ro={};ids.forEach((id,i)=>ro[id]={r:i<ni?'i':'c',a:sl[i],n:String(ps.find(p=>p.peer===id).presence.n||'Thú').slice(0,12)});R.emit('start',{seed:Math.random()*1e9|0,roles:ro})}
+function startGame(d){genMap(d.seed);roles=d.roles;dead.clear();done.clear();bodies=[];M=null;winner=null;phase='play';hold=0;const rs=[0,1,2,3,4,5,6,7,8,9,10,11].sort(()=>rnd()-.5).slice(0,8);tasks=rs.map((r,i)=>({x:((r%4)*10+5)*T+20,y:((r/4|0)*8+2)*T+20,n:TN[i]}));spawn();killCD=Date.now()+12000;ov.className='';ov.innerHTML='';msg(myRole()==='i'?'Bạn là KẺ SĂN MỒI. Âm thầm hạ gục từng người (Space). Đừng để bị phát hiện.':myRole()==='c'?'Bạn là THÚ SỐNG SÓT. Hoàn thành nhiệm vụ ❗ và tìm ra kẻ săn mồi.':'Bạn đang xem trận đấu.',6000)}
+function checkWin(){if(phase!=='play')return;const ids=Object.keys(roles).filter(alive),ni=ids.filter(i=>roles[i].r==='i').length,nc=ids.length-ni;if(!ni)winner='c';else if(ni>=nc)winner='i';else if(tasks.length&&done.size>=tasks.length)winner='c';if(winner){phase='over';ovOver()}}
+function tryKill(){if(!R||phase!=='play'||myRole()!=='i'||!alive(myId())||Date.now()<killCD)return;let best=null,bd=75;peers().forEach(p=>{if(p.isMe||!alive(p.peer)||roles[p.peer].r!=='c')return;const d=Math.hypot(p.presence.x-P.x,p.presence.y-P.y);if(d<bd){bd=d;best=p.peer}});if(best){R.emit('kill',{v:best});killCD=Date.now()+20000}}
+function tryReport(){if(R&&phase==='play'&&alive(myId())&&bodies.some(b=>Math.hypot(b.x-P.x,b.y-P.y)<85))R.emit('report',{})}
+function vote(to){if(phase==='meet'&&M&&!M.res&&alive(myId())&&!M.votes[myId()])R.emit('vote',{to})}
+function resolve(){const tl={};Object.values(M.votes).forEach(v=>tl[v]=(tl[v]||0)+1);let top=null,mx=0,tie=0;for(const k in tl){if(tl[k]>mx){mx=tl[k];top=k;tie=0}else if(tl[k]===mx)tie=1}const ej=top&&top!=='skip'&&!tie&&roles[top]?top:null;if(ej)dead.add(ej);M.res={id:ej};M.back=Date.now()+5000;ovMeet()}
 function endMeet(){phase='play';M=null;spawn();killCD=Date.now()+10000;ov.innerHTML='';ov.className='';checkWin()}
-
-// ---------- giao diện ----------
-function ovLobby(){ov.className='top';ov.innerHTML='<div class="pn"><h2>🐺 TRẠM SÂU</h2><small>Bạn mắc kẹt trong trạm nghiên cứu bỏ hoang cùng bầy thú. Một kẻ trong số các bạn đã thôi là thú…</small><div><input id="nk" maxlength="12" placeholder="Tên của bạn"></div><b>Trong phòng:</b><ul id="pl"></ul><button id="go">▶ Bắt đầu</button><div id="hint" style="color:#aaa"></div><small>WASD/mũi tên: chạy · giữ E: làm nhiệm vụ / báo xác · Space: cắn (kẻ săn mồi). Trên điện thoại: kéo ngón tay để đi, dùng nút góc phải.</small></div>';
- $('nk').value=P.n;$('nk').oninput=e=>P.n=e.target.value.slice(0,12)||'Thú';$('go').onclick=startHost}
-function ovMeet(){ov.className='';let h='<div class="pn" style="min-width:260px"><h2>🔦 Họp khẩn cấp</h2>';
- if(M.res){const e=M.res.id;h+=e?'<p><b>'+esc(roles[e].n)+'</b> bị trục xuất… hắn '+(roles[e].r=='i'?'<b style="color:#f55">LÀ kẻ săn mồi!</b>':'<b>không phải</b> kẻ săn mồi.')+'</p>':'<p>Không ai bị trục xuất.</p>'}
- else{h+='<p>Ai là kẻ săn mồi? <span id="tm"></span></p>';const can=alive(myId())&&!M.votes[myId()];
-  Object.keys(roles).filter(alive).forEach(id=>{h+='<button data-v="'+esc(id)+'"'+(can?'':' disabled')+'>'+esc(roles[id].n)+' ('+AN[roles[id].a][0]+')'+(M.votes[id]?' ✓':'')+'</button><br>'});
-  h+='<button data-v="skip"'+(can?'':' disabled')+'>Bỏ qua</button>';if(!alive(myId()))h+='<p><small>Hồn ma không được bỏ phiếu.</small></p>'}
- ov.innerHTML=h+'</div>'}
-function ovOver(){ov.className='';let h='<div class="pn"><h2>'+(winner=='c'?'🌅 Thú sống sót chiến thắng!':'🩸 Kẻ săn mồi chiến thắng!')+'</h2>';
- Object.keys(roles).forEach(id=>h+='<div>'+esc(roles[id].n)+' – '+AN[roles[id].a][0]+' – '+(roles[id].r=='i'?'<b style="color:#f55">Kẻ săn mồi</b>':'Sống sót')+'</div>');
- h+=isHost()?'<button id="rs">↺ Chơi lại</button>':'<small>Chờ chủ phòng chơi lại…</small>';ov.innerHTML=h+'</div>';
- if($('rs'))$('rs').onclick=()=>R.emit('reset',{})}
+function ovLobby(){ov.className='top';ov.innerHTML='<div class="pn"><h2>🐺 TRẠM SÂU</h2><small>Bạn mắc kẹt trong trạm nghiên cứu bỏ hoang cùng bầy thú. Một kẻ trong số các bạn đã thôi là thú…</small><div><input id="nk" maxlength="12" placeholder="Tên của bạn"></div><button id="createRoom">Tạo phòng</button><div>Mã phòng: <b id="roomCode">—</b> <button id="copyRoom">Sao chép mã</button></div><div><input id="roomId" placeholder="Nhập mã ID phòng"><button id="joinRoom">Tham gia</button></div><b>Trong phòng:</b><ul id="pl"></ul><button id="go" style="display:none">▶ Bắt đầu</button><div id="hint" style="color:#aaa"></div><small>WASD/mũi tên: chạy · giữ E: làm nhiệm vụ / báo xác · Space: cắn (kẻ săn mồi). Trên điện thoại: kéo ngón tay để đi, dùng nút góc phải.</small></div>'; $('nk').value=P.n;$('nk').oninput=e=>P.n=e.target.value.slice(0,12)||'Thú';$('createRoom').onclick=createRoom;$('joinRoom').onclick=joinRoom;$('go').onclick=startHost;$('copyRoom').onclick=async()=>{const id=$('roomCode').textContent;if(!id||id==='—')return;try{await navigator.clipboard.writeText(id);msg('Đã sao chép mã phòng!')}catch(e){msg('Hãy chọn và sao chép mã: '+id)}}}
+function ovMeet(){ov.className='';let h='<div class="pn" style="min-width:260px"><h2>🔦 Họp khẩn cấp</h2>';if(M.res){const e=M.res.id;h+=e?'<p><b>'+esc(roles[e].n)+'</b> bị trục xuất… hắn '+(roles[e].r==='i'?'<b style="color:#f55">LÀ kẻ săn mồi!</b>':'<b>không phải</b> kẻ săn mồi.')+'</p>':'<p>Không ai bị trục xuất.</p>'}else{h+='<p>Ai là kẻ săn mồi? <span id="tm"></span></p>';const can=alive(myId())&&!M.votes[myId()];Object.keys(roles).filter(alive).forEach(id=>{h+='<button data-v="'+esc(id)+'"'+(can?'':' disabled')+'>'+esc(roles[id].n)+' ('+AN[roles[id].a][0]+')'+(M.votes[id]?' ✓':'')+'</button><br>'});h+='<button data-v="skip"'+(can?'':' disabled')+'>Bỏ qua</button>';if(!alive(myId()))h+='<p><small>Hồn ma không được bỏ phiếu.</small></p>'}ov.innerHTML=h+'</div>'}
+function ovOver(){ov.className='';let h='<div class="pn"><h2>'+(winner==='c'?'🌅 Thú sống sót chiến thắng!':'🩸 Kẻ săn mồi chiến thắng!')+'</h2>';Object.keys(roles).forEach(id=>h+='<div>'+esc(roles[id].n)+' – '+AN[roles[id].a][0]+' – '+(roles[id].r==='i'?'<b style="color:#f55">Kẻ săn mồi</b>':'Sống sót')+'</div>');h+=isHost()?'<button id="rs">↺ Chơi lại</button>':'<small>Chờ chủ phòng chơi lại…</small>';ov.innerHTML=h+'</div>';if($('rs'))$('rs').onclick=()=>R.emit('reset',{})}
 ov.onclick=e=>{const b=e.target.closest('button');if(b&&b.dataset.v)vote(b.dataset.v)};
-
-// ---------- vẽ nhân vật thú ----------
-function critter(c,a,x,y,f,st,al,nm,red){const A=AN[a%8],s=Math.sin(st)*3;
- c.save();c.translate(x,y);c.globalAlpha=al;
- c.fillStyle='#111';c.fillRect(-7,8,6,8+s);c.fillRect(1,8,6,8-s);
- c.fillStyle=SH[a%8];c.fillRect(-10,-4,20,16);c.fillStyle='#0004';c.fillRect(-10,6,20,3);
- c.fillStyle=A[1];
- if(A[2]==1){[-1,1].forEach(k=>{c.beginPath();c.moveTo(k*12,-17);c.lineTo(k*9,-31);c.lineTo(k*2,-23);c.fill()})}
- else if(A[2]==0){[-1,1].forEach(k=>{c.beginPath();c.arc(k*10,-24,5,0,7);c.fill()})}
- else if(A[2]==2){[-1,1].forEach(k=>{c.fillRect(k*6-3,-44,6,24)})}
- c.beginPath();c.arc(0,-14,12,0,7);c.fill();
- if(A[3]==3){c.fillStyle='#e90';c.beginPath();c.moveTo(f*10,-17);c.lineTo(f*23,-11);c.lineTo(f*10,-8);c.fill()}
- else{c.fillStyle='#d9c8b4';c.beginPath();c.ellipse(f*(7+A[3]),-9,5+A[3]*2,4,0,0,7);c.fill();c.fillStyle='#111';c.beginPath();c.arc(f*(11+A[3]*2),-10,2,0,7);c.fill();
-  if(A[3]==4){c.fillStyle='#fff';c.fillRect(f*10,-7,2,5)}}
- c.shadowColor='#f90';c.shadowBlur=8;c.fillStyle='#ffd34d';
- [-4,3].forEach(k=>c.fillRect(f*3+k-1,-18,3,3));c.shadowBlur=0;
- c.strokeStyle='#000';c.lineWidth=1.5;c.beginPath();c.moveTo(f*3-6,-22);c.lineTo(f*3-1,-19);c.moveTo(f*3+6,-22);c.lineTo(f*3+1,-19);c.stroke();
- if(nm){c.fillStyle=red?'#f44':'#fff';c.font='11px system-ui';c.textAlign='center';c.fillText(nm,0,-48)}
- c.restore()}
-
-// ---------- vòng lặp ----------
+function critter(c,a,x,y,f,st,al,nm,red){const A=AN[a%8],s=Math.sin(st)*3;c.save();c.translate(x,y);c.globalAlpha=al;c.fillStyle='#111';c.fillRect(-7,8,6,8+s);c.fillRect(1,8,6,8-s);c.fillStyle=SH[a%8];c.fillRect(-10,-4,20,16);c.fillStyle='#0004';c.fillRect(-10,6,20,3);c.fillStyle=A[1];if(A[2]===1){[-1,1].forEach(k=>{c.beginPath();c.moveTo(k*12,-17);c.lineTo(k*9,-31);c.lineTo(k*2,-23);c.fill()})}else if(A[2]===0){[-1,1].forEach(k=>{c.beginPath();c.arc(k*10,-24,5,0,7);c.fill()})}else if(A[2]===2){[-1,1].forEach(k=>c.fillRect(k*6-3,-44,6,24))}c.beginPath();c.arc(0,-14,12,0,7);c.fill();if(A[3]===3){c.fillStyle='#e90';c.beginPath();c.moveTo(f*10,-17);c.lineTo(f*23,-11);c.lineTo(f*10,-8);c.fill()}else{c.fillStyle='#d9c8b4';c.beginPath();c.ellipse(f*(7+A[3]),-9,5+A[3]*2,4,0,0,7);c.fill();c.fillStyle='#111';c.beginPath();c.arc(f*(11+A[3]*2),-10,2,0,7);c.fill();if(A[3]===4){c.fillStyle='#fff';c.fillRect(f*10,-7,2,5)}}c.shadowColor='#f90';c.shadowBlur=8;c.fillStyle='#ffd34d';[-4,3].forEach(k=>c.fillRect(f*3+k-1,-18,3,3));c.shadowBlur=0;c.strokeStyle='#000';c.lineWidth=1.5;c.beginPath();c.moveTo(f*3-6,-22);c.lineTo(f*3-1,-19);c.moveTo(f*3+6,-22);c.lineTo(f*3+1,-19);c.stroke();if(nm){c.fillStyle=red?'#f44':'#fff';c.font='11px system-ui';c.textAlign='center';c.fillText(nm,0,-48)}c.restore()}
 const dk=document.createElement('canvas');dk.width=cv.width;dk.height=cv.height;
-function update(dt,t){const me=myId();if(!me)return;
- if(phase=='meet'&&M){if(!M.res&&(Date.now()>M.end||Object.keys(roles).filter(alive).every(i=>M.votes[i])))resolve();
-  else if(M.res&&Date.now()>M.back)endMeet();if($('tm'))$('tm').textContent=Math.max(0,(M.end-Date.now())/1000|0)+'s'}
- if((phase=='play'||phase=='lobby')&&!(document.activeElement&&document.activeElement.tagName=='INPUT')){
-  let dx=(keys.KeyD||keys.ArrowRight?1:0)-(keys.KeyA||keys.ArrowLeft?1:0),dy=(keys.KeyS||keys.ArrowDown?1:0)-(keys.KeyW||keys.ArrowUp?1:0);
-  if(js){dx=js.x;dy=js.y}P.m=dx||dy?1:0;
-  if(P.m){const l=Math.hypot(dx,dy),s=(dead.has(me)?210:170)*dt;dx/=l;dy/=l;if(canGo(P.x+dx*s,P.y))P.x+=dx*s;if(canGo(P.x,P.y+dy*s))P.y+=dy*s;if(dx)P.f=dx>0?1:-1}}
- if(phase=='play'){checkWin();let near=-1;tasks.forEach((k,i)=>{if(!done.has(i)&&Math.hypot(k.x-P.x,k.y-P.y)<50)near=i});
-  if(myRole()=='c'&&near>=0&&keys.KeyE){hold+=dt;if(hold>2.2){hold=0;done.add(near);R.emit('task',{i:near})}}else hold=0;
-  const r=myRole();$('bK').style.display=r=='i'&&alive(me)?'block':'none';$('bE').style.display=r?'block':'none';
-  $('bK').textContent=Date.now()<killCD?'CẮN '+Math.ceil((killCD-Date.now())/1000):'CẮN'}
- else{$('bK').style.display=$('bE').style.display='none'}}
-function draw(t){const c=cv.getContext('2d'),W=cv.width,H=cv.height,me=myId(),md=phase!='lobby'&&dead.has(me),spec=phase!='lobby'&&!roles[me];
- const cx=Math.round(Math.max(0,Math.min(MW*T-W,P.x-W/2))),cy=Math.round(Math.max(0,Math.min(MH*T-H,P.y-H/2)));
- c.fillStyle='#0b0a0e';c.fillRect(0,0,W,H);c.save();c.translate(-cx,-cy);
- for(let y=cy/T|0;y<=(cy+H)/T;y++)for(let x=cx/T|0;x<=(cx+W)/T;x++){if(!G[y]||G[y][x]===undefined)continue;
-  if(G[y][x]){c.fillStyle='#2b2933';c.fillRect(x*T,y*T,T,T);c.fillStyle='#3d3a49';c.fillRect(x*T,y*T,T,6)}
-  else{c.fillStyle=(x+y)%2?'#16151b':'#19181f';c.fillRect(x*T,y*T,T,T)}}
- tasks.forEach((k,i)=>{if(done.has(i))return;c.fillStyle='rgba(255,200,50,'+(.5+.3*Math.sin(t/300+i))+')';c.beginPath();c.arc(k.x,k.y,12,0,7);c.fill();
-  c.fillStyle='#000';c.font='bold 14px sans-serif';c.textAlign='center';c.fillText('!',k.x,k.y+5);
-  if(Math.hypot(k.x-P.x,k.y-P.y)<60){c.fillStyle='#fd6';c.font='12px system-ui';c.fillText(k.n,k.x,k.y-18)}});
- bodies.forEach(b=>{c.fillStyle='#700';c.beginPath();c.ellipse(b.x,b.y+10,24,11,0,0,7);c.fill();c.save();c.translate(b.x,b.y);c.rotate(1.5);critter(c,b.a,0,0,1,0,1,'',0);c.restore()});
- const iAmI=myRole()=='i';
- peers().forEach(p=>{if(p.isMe)return;const q=p.presence,id=p.peer,ro=roles[id];if(phase!='lobby'&&!ro)return;
-  const dd=phase!='lobby'&&dead.has(id);if(dd&&!md&&!spec)return;
-  if(phase=='play'&&!md&&!spec&&Math.hypot(q.x-P.x,q.y-P.y)>LR+15)return;
-  critter(c,ro?ro.a:hash(id),q.x||0,q.y||0,q.f||1,q.m?t/80:0,dd?.4:1,ro?ro.n:q.n||'?',ro&&ro.r=='i'&&iAmI)});
- if(!spec)critter(c,roles[me]?roles[me].a:hash(me||'x'),P.x,P.y,P.f,P.m?t/80:0,md?.5:1,P.n,0);
- c.restore();
- if(phase=='play'&&!md&&!spec){const d=dk.getContext('2d');LR=185+Math.sin(t/200)*4-(Math.sin(t/700)*Math.sin(t/230)>.93?70:0);
-  d.globalCompositeOperation='source-over';d.fillStyle='rgba(0,0,0,.97)';d.fillRect(0,0,W,H);d.globalCompositeOperation='destination-out';
-  const g=d.createRadialGradient(P.x-cx,P.y-cy,10,P.x-cx,P.y-cy,LR);g.addColorStop(0,'rgba(0,0,0,1)');g.addColorStop(.6,'rgba(0,0,0,.85)');g.addColorStop(1,'rgba(0,0,0,0)');
-  d.fillStyle=g;d.fillRect(0,0,W,H);c.drawImage(dk,0,0)}
- if(phase=='play'||phase=='over'){c.fillStyle='#000a';c.fillRect(10,10,204,16);c.fillStyle='#d4a017';c.fillRect(12,12,200*(tasks.length?done.size/tasks.length:0),12);
-  c.fillStyle='#fff';c.font='11px system-ui';c.textAlign='left';c.fillText('Nhiệm vụ '+done.size+'/'+tasks.length+(myRole()=='i'?'   •   KẺ SĂN MỒI':md?'   •   HỒN MA':''),14,22)}
- if(hold>0){c.fillStyle='#000a';c.fillRect(W/2-60,H-50,120,12);c.fillStyle='#6c6';c.fillRect(W/2-58,H-48,116*hold/2.2,8)}}
-let last=0;function loop(t){const dt=Math.min(.05,(t-last)/1000);last=t;try{update(dt,t);draw(t)}catch(e){}requestAnimationFrame(loop)}
-addEventListener('keydown',e=>{if(document.activeElement&&document.activeElement.tagName=='INPUT')return;keys[e.code]=1;
- if(e.code=='Space'){e.preventDefault();tryKill()}if(e.code=='KeyE'&&!e.repeat)tryReport();if(e.code.startsWith('Arrow'))e.preventDefault()});
-addEventListener('keyup',e=>keys[e.code]=0);
-$('bK').onclick=tryKill;
-$('bE').onpointerdown=()=>{keys.KeyE=1;tryReport()};addEventListener('pointerup',()=>keys.KeyE=0);
-let ts=null;cv.addEventListener('touchstart',e=>{const t=e.touches[0];ts=[t.clientX,t.clientY]},{passive:true});
-cv.addEventListener('touchmove',e=>{const t=e.touches[0],x=t.clientX-ts[0],y=t.clientY-ts[1];js=Math.hypot(x,y)>14?{x:x,y:y}:null;if(js){const l=Math.hypot(x,y);js.x/=l;js.y/=l}},{passive:true});
-cv.addEventListener('touchend',()=>{js=null;ts=null});
+function update(dt,t){const me=myId();if(!me)return;if(phase==='meet'&&M){if(!M.res&&(Date.now()>M.end||Object.keys(roles).filter(alive).every(i=>M.votes[i])))resolve();else if(M.res&&Date.now()>M.back)endMeet();if($('tm'))$('tm').textContent=Math.max(0,(M.end-Date.now())/1000|0)+'s'}if((phase==='play'||phase==='lobby')&&!(document.activeElement&&document.activeElement.tagName==='INPUT')){let dx=(keys.KeyD||keys.ArrowRight?1:0)-(keys.KeyA||keys.ArrowLeft?1:0),dy=(keys.KeyS||keys.ArrowDown?1:0)-(keys.KeyW||keys.ArrowUp?1:0);if(js){dx=js.x;dy=js.y}P.m=dx||dy?1:0;if(P.m){const l=Math.hypot(dx,dy),s=(dead.has(me)?210:170)*dt;dx/=l;dy/=l;if(canGo(P.x+dx*s,P.y))P.x+=dx*s;if(canGo(P.x,P.y+dy*s))P.y+=dy*s;if(dx)P.f=dx>0?1:-1}}if(phase==='play'){checkWin();let near=-1;tasks.forEach((k,i)=>{if(!done.has(i)&&Math.hypot(k.x-P.x,k.y-P.y)<50)near=i});if(myRole()==='c'&&near>=0&&keys.KeyE){hold+=dt;if(hold>2.2){hold=0;done.add(near);R.emit('task',{i:near})}}else hold=0;const r=myRole();$('bK').style.display=r==='i'&&alive(me)?'block':'none';$('bE').style.display=r?'block':'none';$('bK').textContent=Date.now()<killCD?'CẮN '+Math.ceil((killCD-Date.now())/1000):'CẮN'}else{$('bK').style.display=$('bE').style.display='none'}}
+function draw(t){const c=cv.getContext('2d'),W=cv.width,H=cv.height,me=myId(),md=phase!=='lobby'&&dead.has(me),spec=phase!=='lobby'&&!roles[me];const cx=Math.round(Math.max(0,Math.min(MW*T-W,P.x-W/2))),cy=Math.round(Math.max(0,Math.min(MH*T-H,P.y-H/2)));c.fillStyle='#0b0a0e';c.fillRect(0,0,W,H);c.save();c.translate(-cx,-cy);for(let y=cy/T|0;y<=(cy+H)/T;y++)for(let x=cx/T|0;x<=(cx+W)/T;x++){if(!G[y]||G[y][x]===undefined)continue;if(G[y][x]){c.fillStyle='#2b2933';c.fillRect(x*T,y*T,T,T);c.fillStyle='#3d3a49';c.fillRect(x*T,y*T,T,6)}else{c.fillStyle=(x+y)%2?'#16151b':'#19181f';c.fillRect(x*T,y*T,T,T)}}tasks.forEach((k,i)=>{if(done.has(i))return;c.fillStyle='rgba(255,200,50,'+(.5+.3*Math.sin(t/300+i))+')';c.beginPath();c.arc(k.x,k.y,12,0,7);c.fill();c.fillStyle='#000';c.font='bold 14px sans-serif';c.textAlign='center';c.fillText('!',k.x,k.y+5);if(Math.hypot(k.x-P.x,k.y-P.y)<60){c.fillStyle='#fd6';c.font='12px system-ui';c.fillText(k.n,k.x,k.y-18)}});bodies.forEach(b=>{c.fillStyle='#700';c.beginPath();c.ellipse(b.x,b.y+10,24,11,0,0,7);c.fill();c.save();c.translate(b.x,b.y);c.rotate(1.5);critter(c,b.a,0,0,1,0,1,'',0);c.restore()});const iAmI=myRole()==='i';peers().forEach(p=>{if(p.isMe)return;const q=p.presence||{},id=p.peer,ro=roles[id];if(phase!=='lobby'&&!ro)return;const dd=phase!=='lobby'&&dead.has(id);if(dd&&!md&&!spec)return;if(phase==='play'&&!md&&!spec&&Math.hypot((q.x||0)-P.x,(q.y||0)-P.y)>LR+15)return;critter(c,ro?ro.a:hash(id),q.x||0,q.y||0,q.f||1,q.m?t/80:0,dd?.4:1,ro?ro.n:q.n||'?',ro&&ro.r==='i'&&iAmI)});if(!spec)critter(c,roles[me]?roles[me].a:hash(me||'x'),P.x,P.y,P.f,P.m?t/80:0,md?.5:1,P.n,0);c.restore();if(phase==='play'&&!md&&!spec){const d=dk.getContext('2d');LR=185+Math.sin(t/200)*4-(Math.sin(t/700)*Math.sin(t/230)>.93?70:0);d.globalCompositeOperation='source-over';d.fillStyle='rgba(0,0,0,.97)';d.fillRect(0,0,W,H);d.globalCompositeOperation='destination-out';const g=d.createRadialGradient(P.x-cx,P.y-cy,10,P.x-cx,P.y-cy,LR);g.addColorStop(0,'rgba(0,0,0,1)');g.addColorStop(.6,'rgba(0,0,0,.85)');g.addColorStop(1,'rgba(0,0,0,0)');d.fillStyle=g;d.fillRect(0,0,W,H);c.drawImage(dk,0,0)}if(phase==='play'||phase==='over'){c.fillStyle='#000a';c.fillRect(10,10,204,16);c.fillStyle='#d4a017';c.fillRect(12,12,200*(tasks.length?done.size/tasks.length:0),12);c.fillStyle='#fff';c.font='11px system-ui';c.textAlign='left';c.fillText('Nhiệm vụ '+done.size+'/'+tasks.length+(myRole()==='i'?'   •   KẺ SĂN MỒI':md?'   •   HỒN MA':''),14,22)}if(hold>0){c.fillStyle='#000a';c.fillRect(W/2-60,H-50,120,12);c.fillStyle='#6c6';c.fillRect(W/2-58,H-48,116*hold/2.2,8)}}
+let last=0;function loop(t){const dt=Math.min(.05,(t-last)/1000);last=t;try{update(dt,t);draw(t)}catch(e){console.error(e)}requestAnimationFrame(loop)}
+addEventListener('keydown',e=>{if(document.activeElement&&document.activeElement.tagName==='INPUT')return;keys[e.code]=1;if(e.code==='Space'){e.preventDefault();tryKill()}if(e.code==='KeyE'&&!e.repeat)tryReport();if(e.code.startsWith('Arrow'))e.preventDefault()});addEventListener('keyup',e=>keys[e.code]=0);$('bK').onclick=tryKill;$('bE').onpointerdown=()=>{keys.KeyE=1;tryReport()};addEventListener('pointerup',()=>keys.KeyE=0);
+let ts=null;cv.addEventListener('touchstart',e=>{const t=e.touches[0];ts=[t.clientX,t.clientY]},{passive:true});cv.addEventListener('touchmove',e=>{if(!ts)return;const t=e.touches[0],x=t.clientX-ts[0],y=t.clientY-ts[1];js=Math.hypot(x,y)>14?{x,y}:null;if(js){const l=Math.hypot(x,y);js.x/=l;js.y/=l}},{passive:true});cv.addEventListener('touchend',()=>{js=null;ts=null});
 init();requestAnimationFrame(loop);
 </script></body></html>
